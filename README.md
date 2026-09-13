@@ -89,6 +89,8 @@ The example configuration contains these settings:
 
 `clear_on_pause` clears the current Discord activity when Web Scrobbler reports a pause or stop event.
 
+OpenPresence also clears the current activity when the remaining media duration has elapsed without a new valid media event, even when `clear_on_pause` is disabled. The timeout uses `duration - position` in seconds, with a 10-minute fallback when the duration is missing or invalid. Each valid event received through `/media` or `/scrobbler` recalculates the timeout. New playback events restore the activity.
+
 ### Player-specific Discord applications
 
 OpenPresence can use a different Discord application for each player. When it sees a new player name, it adds an entry to `players` in `config.json`:
