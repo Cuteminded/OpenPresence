@@ -4,7 +4,7 @@ import time
 from urllib.parse import quote, urlencode, urlparse
 
 from pypresence import Presence
-from pypresence.types import ActivityType
+from pypresence.types import ActivityType, StatusDisplayType
 
 from openpresence.config import CONFIG, get_player_settings
 from openpresence.media import MediaEvent
@@ -59,6 +59,8 @@ def build_presence(event: MediaEvent, activity_type: int, custom_client: bool) -
         "large_text": event.album or event.title,
         "start": started_at,
     }
+    if activity_type == ActivityType.LISTENING:
+        presence["status_display_type"] = StatusDisplayType.DETAILS
     if event.duration:
         presence["end"] = int(started_at + event.duration)
     if event.artwork_url:
