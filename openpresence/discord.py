@@ -55,7 +55,7 @@ def build_presence(event: MediaEvent, activity_type: int, custom_client: bool) -
     presence = {
         "activity_type": ActivityType(activity_type),
         "details": event.title,
-        "state": f"by {event.artist}",
+        "state": event.artist,
         "large_text": event.album or event.title,
         "start": started_at,
     }
