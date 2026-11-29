@@ -60,7 +60,7 @@ def build_presence(event: MediaEvent, activity_type: int, custom_client: bool) -
         "start": started_at,
     }
     if activity_type == ActivityType.LISTENING:
-        presence["status_display_type"] = StatusDisplayType.DETAILS
+        presence["status_display_type"] = StatusDisplayType.STATE
     if event.duration:
         presence["end"] = int(started_at + event.duration)
     if event.artwork_url:
