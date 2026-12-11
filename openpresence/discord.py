@@ -1,19 +1,66 @@
+import asyncio
+import json
 import os
+import struct
+import sys
 import threading
 import time
 from urllib.parse import quote, urlencode, urlparse
 
 from pypresence import Presence
+from pypresence.exceptions import (ConnectionTimeout,DiscordError,DiscordNotFound,InvalidID,InvalidPipe)
 from pypresence.types import ActivityType, StatusDisplayType
 
 from openpresence.config import CONFIG, get_player_settings
 from openpresence.media import MediaEvent
 
 
+class _WindowsPresence(Presence):
+    async def handshake(self) -> None:
+        # Phoenix can reject pypresence's read-only probe before the RPC connection.
+        connection_error = DiscordNotFound()
+        for index in range(10):
+            try:
+                await self._handshake_on_pipe(rf"\\.\pipe\discord-ipc-{index}")
+            except InvalidPipe:
+                continue
+            except (OSError, EOFError, asyncio.TimeoutError, ConnectionTimeout) as error:
+                connection_error = error
+            else:
+                return
+        raise connection_error
+
+    async def _handshake_on_pipe(self, path: str) -> None:
+        await self.create_reader_writer(path)
+        try:
+            self.send_data(0, {"v": 1, "client_id": self.client_id})
+            await asyncio.wait_for(self._read_ready(), self.response_timeout)
+        except BaseException:
+            self.sock_writer.close()
+            self.sock_writer = None
+            self.sock_reader = None
+            raise
+
+    async def _read_ready(self) -> None:
+        opcode, size = struct.unpack("<II", await self.sock_reader.readexactly(8))
+        response = json.loads(await self.sock_reader.readexactly(size))
+        if "code" in response:
+            if response["message"] == "Invalid Client ID":
+                raise InvalidID
+            raise DiscordError(response["code"], response["message"])
+        if opcode != 1 or response.get("evt") != "READY":
+            raise InvalidPipe
+
+
+def _create_client(client_id: str) -> Presence:
+    client_type = _WindowsPresence if sys.platform == "win32" else Presence
+    return client_type(client_id)
+
+
 class DiscordPresence:
     def __init__(self, client_id: str) -> None:
         self.client_id = client_id
-        self.client = Presence(client_id)
+        self.client = _create_client(client_id)
         self.lock = threading.Lock()
         self.connected = False
 
@@ -46,7 +93,7 @@ class DiscordPresence:
             self.client.clear()
             self.client.close()
         self.client_id = client_id
-        self.client = Presence(client_id)
+        self.client = _create_client(client_id)
         self.connected = False
 
 
