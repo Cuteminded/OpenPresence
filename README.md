@@ -190,7 +190,7 @@ python server.py --background
 ```
 
 The command prints the process ID. OpenPresence writes output to the configured log file.
-If OpenPresence cannot connect to Discord during startup, it sends a desktop notification and then exits. This also applies when it runs in the foreground. Notifications use the native notification system on Windows, macOS, and Linux.
+If Discord is offline at startup, OpenPresence keeps running and tries to connect when playback starts or resumes. If the connection drops during playback, OpenPresence reconnects and retries the same track once. If Discord is still unavailable, it waits for the next playback update.
 
 Stop the process on Windows PowerShell:
 

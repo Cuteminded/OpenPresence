@@ -2,11 +2,90 @@ import asyncio
 import json
 import struct
 import unittest
-from unittest.mock import AsyncMock, Mock
+from contextlib import ExitStack
+from unittest.mock import AsyncMock, Mock, patch
 
-from pypresence.exceptions import InvalidID, InvalidPipe
+from pypresence.exceptions import DiscordNotFound, InvalidID, InvalidPipe, PipeClosed, ResponseTimeout, ServerError
 
-from openpresence.discord import _WindowsPresence
+from openpresence.app import create_app
+from openpresence.config import CONFIG
+from openpresence.discord import _Presence, _WindowsPresence, create_discord_presence
+
+
+class DiscordReconnectTests(unittest.TestCase):
+    def setUp(self):
+        stack = ExitStack()
+        self.addCleanup(stack.close)
+        self.first, self.second, self.third = Mock(), Mock(), Mock()
+        clients = [self.first, self.second, self.third]
+        self.create_client = stack.enter_context(patch("openpresence.discord._create_client", side_effect=clients))
+        self.settings = stack.enter_context(patch("openpresence.discord.get_player_settings"))
+        self.settings.return_value = ("123", False, 2)
+        stack.enter_context(patch.dict(CONFIG["discord"], enabled=True, clear_on_pause=True))
+        stack.enter_context(patch.dict("os.environ", DISCORD_CLIENT_ID="123"))
+        stack.enter_context(patch("openpresence.playback.threading.Timer"))
+
+    def test_scrobbler_retries_same_song_after_disconnect(self):
+        app = create_app().test_client()
+        self.first.update.side_effect = PipeClosed
+        self.first.close.side_effect = BrokenPipeError
+        song = {"parsed": {"track": "New song", "artist": "Artist"}}
+        response = app.post("/scrobbler", json={"eventName": "nowPlaying", "data": {"song": song}})
+
+        self.assertEqual(response.status_code, 200)
+        self.first.loop.close.assert_called_once_with()
+        self.second.connect.assert_called_once_with()
+        self.second.update.assert_called_once_with(**self.first.update.call_args.kwargs)
+        self.assertEqual(self.second.update.call_args.kwargs["details"], "New song")
+
+    def test_offline_startup_retries_only_on_playback(self):
+        self.first.connect.side_effect = DiscordNotFound
+        self.second.connect.side_effect = DiscordNotFound
+        app = create_app().test_client()
+        app.post("/media", json={"state": "paused"})
+        self.assertEqual(self.create_client.call_count, 1)
+        app.post("/media", json={"state": "playing", "title": "Offline"})
+        self.assertEqual(self.create_client.call_count, 2)
+        app.post("/media", json={"state": "playing", "title": "Online"})
+        self.third.connect.assert_called_once_with()
+        self.assertEqual(self.third.update.call_args.kwargs["details"], "Online")
+
+    def test_second_disconnect_waits_for_next_song(self):
+        app = create_app().test_client()
+        self.first.update.side_effect = PipeClosed
+        self.second.update.side_effect = ResponseTimeout
+        app.post("/media", json={"state": "playing"})
+        self.assertEqual(self.create_client.call_count, 2)
+        app.post("/media", json={"state": "playing", "title": "Next song"})
+        self.assertEqual(self.third.update.call_args.kwargs["details"], "Next song")
+
+    def test_broken_pipe_during_player_switch_does_not_block_new_player(self):
+        app = create_app().test_client()
+        self.first.clear.side_effect = PipeClosed
+        self.settings.return_value = ("456", True, 2)
+        app.post("/media", json={"state": "playing"})
+        self.create_client.assert_called_with("456")
+        self.second.update.assert_called_once()
+
+    def test_rejected_activity_does_not_reconnect(self):
+        self.first.update.side_effect = ServerError("Invalid activity")
+        create_app().test_client().post("/media", json={"state": "playing"})
+        self.create_client.assert_called_once_with("123")
+
+    def test_invalid_id_still_fails_startup(self):
+        self.first.connect.side_effect = InvalidID
+        with self.assertRaisesRegex(RuntimeError, "Client ID is Invalid"):
+            create_discord_presence()
+
+
+class PresenceConnectionTests(unittest.TestCase):
+    def test_failed_connection_closes_original_event_loop(self):
+        client = _Presence("123")
+        loop = client.loop
+        client.handshake = AsyncMock(side_effect=DiscordNotFound)
+        with self.assertRaises(DiscordNotFound):
+            client.connect()
+        self.assertTrue(loop.is_closed())
 
 
 class WindowsPresenceTests(unittest.IsolatedAsyncioTestCase):

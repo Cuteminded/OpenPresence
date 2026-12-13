@@ -8,14 +8,26 @@ import time
 from urllib.parse import quote, urlencode, urlparse
 
 from pypresence import Presence
-from pypresence.exceptions import (ConnectionTimeout,DiscordError,DiscordNotFound,InvalidID,InvalidPipe)
+from pypresence.exceptions import ConnectionTimeout, DiscordError, DiscordNotFound, InvalidID, InvalidPipe, PipeClosed, ResponseTimeout
 from pypresence.types import ActivityType, StatusDisplayType
 
 from openpresence.config import CONFIG, get_player_settings
 from openpresence.media import MediaEvent
 
+CONNECTION_ERRORS = (DiscordNotFound, InvalidPipe, PipeClosed, ConnectionTimeout, ResponseTimeout, OSError, EOFError)
 
-class _WindowsPresence(Presence):
+
+class _Presence(Presence):
+    def connect(self) -> None:
+        # pypresence.connect() replaces the event loop created by its constructor.
+        try:
+            self.loop.run_until_complete(self.handshake())
+        except Exception:
+            self.loop.close()
+            raise
+
+
+class _WindowsPresence(_Presence):
     async def handshake(self) -> None:
         # Phoenix can reject pypresence's read-only probe before the RPC connection.
         connection_error = DiscordNotFound()
@@ -53,16 +65,15 @@ class _WindowsPresence(Presence):
 
 
 def _create_client(client_id: str) -> Presence:
-    client_type = _WindowsPresence if sys.platform == "win32" else Presence
+    client_type = _WindowsPresence if sys.platform == "win32" else _Presence
     return client_type(client_id)
 
 
 class DiscordPresence:
     def __init__(self, client_id: str) -> None:
         self.client_id = client_id
-        self.client = _create_client(client_id)
+        self.client: Presence | None = None
         self.lock = threading.Lock()
-        self.connected = False
 
     def connect(self) -> None:
         with self.lock:
@@ -72,29 +83,45 @@ class DiscordPresence:
         client_id, custom_client, activity_type = get_player_settings(event.source_name)
         presence = build_presence(event, activity_type, custom_client)
         with self.lock:
-            self._use_client_id(client_id)
-            self._ensure_connected()
-            self.client.update(**presence)
+            if client_id != self.client_id:
+                self._clear_if_connected()
+                self._disconnect()
+                self.client_id = client_id
+            for attempt in range(2):
+                client = self._ensure_connected()
+                try:
+                    client.update(**presence)
+                    return
+                except CONNECTION_ERRORS:
+                    self._disconnect()
+                    if attempt:
+                        raise
 
     def clear(self) -> None:
         with self.lock:
-            self._ensure_connected()
-            self.client.clear()
+            self._clear_if_connected()
 
-    def _ensure_connected(self) -> None:
-        if not self.connected:
-            self.client.connect()
-            self.connected = True
+    def _ensure_connected(self) -> Presence:
+        if self.client is None:
+            client = _create_client(self.client_id)
+            client.connect()
+            self.client = client
+        return self.client
 
-    def _use_client_id(self, client_id: str) -> None:
-        if client_id == self.client_id:
-            return
-        if self.connected:
-            self.client.clear()
-            self.client.close()
-        self.client_id = client_id
-        self.client = _create_client(client_id)
-        self.connected = False
+    def _clear_if_connected(self) -> None:
+        if self.client is not None:
+            try:
+                self.client.clear()
+            except CONNECTION_ERRORS:
+                self._disconnect()
+
+    def _disconnect(self) -> None:
+        if self.client is not None:
+            client, self.client = self.client, None
+            try:
+                client.close()
+            except CONNECTION_ERRORS:
+                client.loop.close()
 
 
 def build_presence(event: MediaEvent, activity_type: int, custom_client: bool) -> dict:
@@ -135,9 +162,12 @@ def create_discord_presence() -> DiscordPresence | None:
     discord = DiscordPresence(client_id)
     try:
         discord.connect()
+    except CONNECTION_ERRORS as error:
+        print(f"Discord unavailable, will retry on playback: {error}")
     except Exception as error:
         raise RuntimeError(f"Could not connect to Discord: {error}") from error
-    print("Connected to Discord")
+    else:
+        print("Connected to Discord")
     return discord
 
 
